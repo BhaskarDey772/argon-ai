@@ -18,9 +18,10 @@ Users select a batch of photos (10–12 at a time). Each photo is uploaded, vali
 ```bash
 docker compose up -d postgres             # Postgres :5433 (add `s3` for local RustFS instead of AWS)
 
+cp .env.example .env                      # repo root: fill in Neon DATABASE_URL + AWS keys / region / bucket
+
 cd server
 npm install                               # also runs `prisma generate`
-cp .env.example .env                      # fill in Neon DATABASE_URL + AWS keys / region / bucket
 npm run migrate                           # prisma migrate deploy
 npm run dev                               # API + in-process worker on :4000
 npm run typecheck                         # tsc --noEmit
@@ -53,7 +54,8 @@ frontend and API share one origin: no CORS, no proxy.
    `s3:ListBucket` on it.
 3. Push to GitHub, then in Render: **New → Blueprint** and pick the repo. `render.yaml` sets the build/start commands,
    the health check and the free plan; Render prompts for `DATABASE_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
-   `AWS_REGION` and `S3_BUCKET`. Node version comes from `.node-version`.
+   `AWS_REGION` and `S3_BUCKET` (or paste your root `.env` via Environment → "Add from .env").
+   Node version comes from `.node-version`.
 
 Free-tier caveats: the service sleeps after ~15 min without traffic (first request then takes ~1 min to wake), and
 `WORKER_CONCURRENCY=1` keeps face detection inside the 512 MB limit (measured ~260 MB after processing).

@@ -11,7 +11,7 @@ import { config } from '../config.ts';
 
 /** Fail fast at startup instead of on the first S3 call. */
 function required(name: string, value: string | undefined): string {
-  if (!value) throw new Error(`Missing required env var ${name} (see server/.env.example)`);
+  if (!value) throw new Error(`Missing required env var ${name} (see .env.example in the repo root)`);
   return value;
 }
 
