@@ -1,6 +1,6 @@
 # Photo Upload & Validation
 
-Users select a batch of photos (10–12 at a time). Each photo is uploaded, validated asynchronously, and sorted into
+Users select a batch of photos (any number at a time). Each photo is uploaded, validated asynchronously, and sorted into
 **Accepted** or **Rejected** with a human-readable reason. Rejected photos can be removed individually or all at once.
 
 | Layer      | Choice                                                                                       |

@@ -43,7 +43,7 @@ export function DropZone({ onFiles }: DropZoneProps) {
     >
       <ImageUpIcon className="size-9" strokeWidth={1.5} aria-hidden />
       <p className="font-medium text-foreground">Click to upload or drag and drop</p>
-      <p className="text-xs">Select 10+ photos at once · JPG, PNG or HEIC · up to 20 MB each</p>
+      <p className="text-xs">Select one or many photos · JPG, PNG or HEIC · up to 20 MB each</p>
       <input
         ref={inputRef}
         type="file"

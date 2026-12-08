@@ -4,14 +4,11 @@ import { CircleCheckIcon, CircleAlertIcon, Trash2Icon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { Progress, ProgressLabel, ProgressValue } from '@/components/ui/progress'
 import { toast } from '@/components/ui/toast'
 import { DropZone } from '@/components/DropZone'
 import { PhotoGrid } from '@/components/PhotoGrid'
 import { Requirements } from '@/components/Requirements'
 import { useImageUploads, type UploadItem } from '@/hooks/useImageUploads'
-
-const TARGET_ACCEPTED = 10
 
 const section = {
   initial: { opacity: 0, y: 12 },
@@ -63,10 +60,6 @@ export default function App() {
 
       <Card>
         <CardContent className="flex flex-col gap-5">
-          <Progress value={Math.min(accepted.length, TARGET_ACCEPTED)} max={TARGET_ACCEPTED}>
-            <ProgressLabel>Accepted photos</ProgressLabel>
-            <ProgressValue>{() => `${accepted.length} of ${TARGET_ACCEPTED}`}</ProgressValue>
-          </Progress>
           <DropZone onFiles={(files) => void addFiles(files)} />
         </CardContent>
       </Card>
@@ -117,9 +110,7 @@ export default function App() {
                     Some photos didn't meet our guidelines
                   </CardTitle>
                   <CardDescription>
-                    {accepted.length >= TARGET_ACCEPTED
-                      ? `You already have ${accepted.length} good photos — replacing these is optional.`
-                      : 'Remove these and upload replacements to reach your goal.'}
+                    Remove these and upload replacements if you need more photos.
                   </CardDescription>
                   <CardAction>
                     <Button variant="destructive" size="sm" onClick={() => handleRemove(rejected.map((it) => it.key))}>
