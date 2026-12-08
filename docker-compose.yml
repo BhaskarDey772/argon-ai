@@ -1,0 +1,29 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: images
+    ports: ["5433:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d images"]
+      interval: 2s
+      retries: 20
+
+  # S3-compatible object storage for local dev (MinIO images are no longer on Docker Hub).
+  # Point the S3_* env vars at real AWS S3 in production — no code change.
+  s3:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: devaccess
+      RUSTFS_SECRET_KEY: devsecret123
+      RUSTFS_CONSOLE_ENABLE: "true"
+    command: /data
+    ports: ["9010:9000", "9011:9001"]
+    volumes: [s3data:/data]
+
+volumes:
+  pgdata:
+  s3data:

@@ -1,0 +1,47 @@
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "ts"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum ImageStatus {
+  processing
+  accepted
+  rejected
+
+  @@map("image_status")
+}
+
+model Image {
+  id               String      @id @default(uuid()) @db.Uuid
+  originalName     String      @map("original_name") @db.VarChar(255)
+  mimeType         String?     @map("mime_type") @db.VarChar(64)
+  sizeBytes        Int         @map("size_bytes")
+  status           ImageStatus @default(processing)
+  /// [{ code: "BLURRY", message: "..." }] — codes for machines, messages for humans
+  rejectionReasons Json        @default("[]") @map("rejection_reasons")
+  /// as uploaded; null when rejected before reaching storage
+  originalKey      String?     @map("original_key") @db.VarChar(512)
+  /// normalized JPEG (HEIC is converted here)
+  processedKey     String?     @map("processed_key") @db.VarChar(512)
+  thumbKey         String?     @map("thumb_key") @db.VarChar(512)
+  width            Int?
+  height           Int?
+  faceCount        Int?        @map("face_count")
+  blurScore        Float?      @map("blur_score")
+  /// 64-bit dHash for near-duplicate detection
+  phash            BigInt?
+  createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  // List endpoint is keyset-paginated on (created_at, id), optionally filtered by status.
+  @@index([createdAt(sort: Desc), id(sort: Desc)])
+  @@index([status, createdAt(sort: Desc), id(sort: Desc)])
+  // + partial index on phash WHERE status='accepted' (raw SQL in the migration; Prisma can't express partial indexes).
+  @@map("images")
+}

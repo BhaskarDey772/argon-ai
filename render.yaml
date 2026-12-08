@@ -1,0 +1,25 @@
+# Render Blueprint: one free web service running the API + frontend on the same port.
+# Secrets are `sync: false` — Render asks for them when the Blueprint is created.
+services:
+  - type: web
+    name: aragon-image-uploader
+    runtime: node
+    plan: free
+    buildCommand: npm run build
+    startCommand: npm start # runs `prisma migrate deploy`, then the server (Render sets PORT)
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL # Neon connection string (?sslmode=require)
+        sync: false
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false
+      - key: AWS_REGION
+        sync: false
+      - key: S3_BUCKET
+        sync: false
+      - key: TRUST_PROXY
+        value: "1"
+      - key: WORKER_CONCURRENCY # free plan has 512 MB RAM; face detection is memory-hungry
+        value: "1"

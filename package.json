@@ -1,0 +1,12 @@
+{
+  "name": "aragon-image-uploader",
+  "private": true,
+  "description": "Production entry point: one Node process serves the API and the built frontend on $PORT.",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "npm ci --prefix server --include=dev && npm ci --prefix web --include=dev && npm run typecheck --prefix server && npm run build --prefix web",
+    "start": "npm run migrate --prefix server && npm start --prefix server"
+  }
+}
