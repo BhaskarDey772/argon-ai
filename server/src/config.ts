@@ -8,8 +8,13 @@ export const config = {
   // Number of reverse proxies in front of the app (Render: 1). 0 = trust none (local).
   trustProxy: num(env.TRUST_PROXY, 0),
   databaseUrl: env.DATABASE_URL ?? 'postgres://app:app@localhost:5433/images',
+  dbPoolMax: num(env.DB_POOL_MAX, 10),
+  redisUrl: env.REDIS_URL || 'redis://localhost:6380',
+  // true: the API process also runs validation and all three pipeline services (single-process dev).
   runWorker: env.RUN_WORKER !== 'false',
   workerConcurrency: num(env.WORKER_CONCURRENCY, 2),
+  // Upload and reprocess requests allowed per client IP.
+  rateLimitPerMinute: num(env.RATE_LIMIT_PER_MINUTE, 30),
   // Required values are checked when the S3 client is built (storage/s3.ts), so pure modules/tests need no creds.
   s3: {
     bucket: env.S3_BUCKET,
@@ -41,5 +46,18 @@ export const rules = {
   // dHash Hamming distance (0–64) at or below which two images are "too similar".
   similarityMaxDistance: 6,
 };
+
+// One entry per service. A failed attempt is retried with exponential backoff before the job is marked failed.
+export const pipeline = {
+  maxAttempts: 3,
+  retryDelayMs: 1000,
+  convertQuality: 92, // near-lossless master that the next two services read
+  compressQuality: 78,
+  variants: [
+    { name: 'thumbnail', maxEdge: 320, quality: 75 },
+    { name: 'web', maxEdge: 1280, quality: 80 },
+    { name: 'full', maxEdge: null, quality: null }, // the compressed image, byte for byte
+  ],
+} as const;
 
 export type Rules = typeof rules;

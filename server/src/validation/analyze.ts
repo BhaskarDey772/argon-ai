@@ -26,12 +26,15 @@ export interface ContentAnalysis {
 }
 
 /**
- * Decode any accepted format into an EXIF-oriented, metadata-stripped JPEG.
  * sharp's prebuilt libvips ships without an HEVC decoder (patents), so HEIC goes through
- * libheif compiled to WASM (heic-convert) first.
+ * libheif compiled to WASM (heic-convert) first. Everything else is returned untouched.
  */
+export const toDecodable = async (buffer: Buffer, mime: string | null): Promise<Buffer> =>
+  isHeic(mime) ? Buffer.from(await heicConvert({ buffer, format: 'JPEG', quality: 0.95 })) : buffer;
+
+/** Decode any accepted format into an EXIF-oriented, metadata-stripped JPEG. */
 export async function normalize(buffer: Buffer, mime: string | null): Promise<Normalized> {
-  const decodable = isHeic(mime) ? Buffer.from(await heicConvert({ buffer, format: 'JPEG', quality: 0.95 })) : buffer;
+  const decodable = await toDecodable(buffer, mime);
   // .rotate() applies EXIF orientation; sharp drops EXIF/GPS on output by default (privacy).
   const jpeg = await sharp(decodable, { limitInputPixels: rules.maxInputPixels })
     .rotate()

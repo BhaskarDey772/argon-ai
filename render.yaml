@@ -11,6 +11,8 @@ services:
     envVars:
       - key: DATABASE_URL # Neon connection string (?sslmode=require)
         sync: false
+      - key: REDIS_URL # job queue; needs maxmemory-policy noeviction
+        sync: false
       - key: AWS_ACCESS_KEY_ID
         sync: false
       - key: AWS_SECRET_ACCESS_KEY

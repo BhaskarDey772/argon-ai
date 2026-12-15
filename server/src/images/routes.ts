@@ -1,13 +1,17 @@
 import { randomUUID } from 'node:crypto';
-import { Router, type ErrorRequestHandler } from 'express';
+import { Router, type ErrorRequestHandler, type Request } from 'express';
 import multer from 'multer';
 import rateLimit from 'express-rate-limit';
 import { fileTypeFromBuffer } from 'file-type';
 import { config } from '../config.ts';
-import { putObject, deleteObjects, signedUrl } from '../storage/s3.ts';
-import { enqueueValidation } from '../queue.ts';
+import { putObject, deleteObjects } from '../storage/s3.ts';
+import { enqueue, publishChange } from '../queue.ts';
+import { allPipelineKeys } from '../pipeline/keys.ts';
+import { failStage, startNewRun } from '../pipeline/repository.ts';
 import { reason } from '../validation/evaluate.ts';
 import type { ImageStatus } from '../generated/prisma/enums.ts';
+import { toDto } from './dto.ts';
+import { streamEvents } from './events.ts';
 import * as repo from './repository.ts';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -22,7 +26,12 @@ const upload = multer({
   limits: { fileSize: config.upload.maxFileBytes, files: config.upload.maxFilesPerRequest },
 });
 
-const uploadLimiter = rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false });
+const processingLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: config.rateLimitPerMinute,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+});
 
 class HttpError extends Error {
   status: number;
@@ -35,21 +44,6 @@ class HttpError extends Error {
 /** Busboy decodes filenames as latin1; recover UTF-8 and strip control chars. Display-only, never a path. */
 const cleanName = (name: string) =>
   Buffer.from(name, 'latin1').toString('utf8').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 255) || 'unnamed';
-
-async function toDto(row: repo.PublicImage) {
-  return {
-    id: row.id,
-    originalName: row.originalName,
-    status: row.status,
-    reasons: row.rejectionReasons,
-    width: row.width,
-    height: row.height,
-    faceCount: row.faceCount,
-    blurScore: row.blurScore,
-    previewUrl: await signedUrl(row.thumbKey),
-    createdAt: row.createdAt,
-  };
-}
 
 const encodeCursor = (row: repo.PublicImage) =>
   Buffer.from(JSON.stringify({ createdAt: row.createdAt.toISOString(), id: row.id })).toString('base64url');
@@ -87,7 +81,7 @@ async function acceptFile(file: Express.Multer.File) {
   await putObject(originalKey, file.buffer, detected.mime);
   const row = await repo.insertImage({ ...base, id, mimeType: detected.mime, originalKey });
   try {
-    await enqueueValidation(id);
+    await enqueue('validate', { imageId: id, run: 0 });
   } catch (err) {
     await repo.updateImage(id, { status: 'rejected', rejectionReasons: [reason('PROCESSING_FAILED')] });
     throw err;
@@ -98,7 +92,7 @@ async function acceptFile(file: Express.Multer.File) {
 export const imagesRouter = Router();
 
 /** POST /api/images — multipart "files"; returns 202 with one record per file. */
-imagesRouter.post('/', uploadLimiter, upload.array('files', config.upload.maxFilesPerRequest), async (req, res) => {
+imagesRouter.post('/', processingLimiter, upload.array('files', config.upload.maxFilesPerRequest), async (req, res) => {
   const files = Array.isArray(req.files) ? req.files : [];
   if (!files.length) throw new HttpError(400, 'No files uploaded (multipart field "files")');
   const rows = await Promise.all(files.map(acceptFile));
@@ -125,6 +119,8 @@ imagesRouter.get('/', async (req, res) => {
   });
 });
 
+imagesRouter.get('/events', streamEvents);
+
 imagesRouter.get('/:id', async (req, res) => {
   if (!UUID_RE.test(req.params.id)) throw new HttpError(400, 'Invalid id');
   const row = await repo.findImage(req.params.id);
@@ -132,12 +128,32 @@ imagesRouter.get('/:id', async (req, res) => {
   res.json({ data: await toDto(row) });
 });
 
+/** POST /api/images/:id/reprocess: run the pipeline again from the stored original, after a failure or on demand. */
+imagesRouter.post('/:id/reprocess', processingLimiter, async (req: Request<{ id: string }>, res) => {
+  const { id } = req.params;
+  if (!UUID_RE.test(id)) throw new HttpError(400, 'Invalid id');
+  if (!(await repo.findImage(id))) throw new HttpError(404, 'Image not found');
+  const run = await startNewRun(id);
+  if (run === null) throw new HttpError(409, 'This image is already being processed, or was never accepted');
+  try {
+    await enqueue('convert', { imageId: id, run });
+  } catch (err) {
+    // Without this the image would sit in "queued" with no job behind it.
+    await failStage({ imageId: id, run }, 'convert', 0, { code: 'QUEUE_UNAVAILABLE', message: 'The job queue is unavailable', permanent: false });
+    throw err;
+  }
+  const row = await repo.findImage(id);
+  if (!row) throw new HttpError(404, 'Image not found');
+  res.status(202).json({ data: await toDto(row) });
+});
+
 imagesRouter.delete('/:id', async (req, res) => {
   if (!UUID_RE.test(req.params.id)) throw new HttpError(400, 'Invalid id');
   const row = await repo.findImage(req.params.id);
   if (!row) throw new HttpError(404, 'Image not found');
   await repo.deleteImage(row.id);
-  await deleteObjects([row.originalKey, row.processedKey, row.thumbKey]);
+  await publishChange(row.id); // other open pages drop the photo too
+  await deleteObjects([row.originalKey, row.processedKey, row.thumbKey, ...allPipelineKeys(row.id)]);
   res.status(204).end();
 });
 

@@ -4,6 +4,7 @@ import express, { type Express } from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
 import { config } from './config.ts';
+import { queueCounts } from './queue.ts';
 import { imagesRouter, errorHandler } from './images/routes.ts';
 
 // Built frontend (`npm run build` in web/). When present, the API also serves the SPA on the same port.
@@ -51,6 +52,7 @@ export function createApp(): Express {
   app.use(cors({ origin: config.webOrigin }));
   app.use(express.json({ limit: '100kb' }));
   app.get('/api/health', (_req, res) => res.json({ ok: true }));
+  app.get('/api/queues', async (_req, res) => void res.json({ data: await queueCounts() })); // backlog per service
   app.use('/api/images', imagesRouter); // Express 5 forwards async handler errors to errorHandler
   serveFrontend(app);
   app.use((_req, res) => res.status(404).json({ error: 'Not found' }));

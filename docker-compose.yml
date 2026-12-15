@@ -1,29 +1,100 @@
+# Whole system on one machine; only S3 is remote (real AWS, credentials from .env).
+#   docker compose up -d --build                                 → http://localhost:4000
+#   docker compose up -d --scale compress=4 --no-recreate        → four compression workers
+
+x-app: &app
+  build: .
+  image: aragon-image-uploader
+  init: true
+  env_file: .env
+  dns: [1.1.1.1, 8.8.8.8] # the DNS of a home router or phone hotspot can fail under many parallel S3 lookups
+  environment: &env
+    # These win over .env, so the local stack can never touch the hosted Neon database.
+    DATABASE_URL: postgres://app:app@postgres:5432/images
+    DIRECT_URL: postgres://app:app@postgres:5432/images
+    REDIS_URL: redis://redis:6379
+    PORT: "4000"
+    RUN_WORKER: "false"
+    WORKER_CONCURRENCY: "1"
+    DB_POOL_MAX: "3"
+  restart: unless-stopped
+  depends_on:
+    migrate: { condition: service_completed_successfully }
+    redis: { condition: service_healthy }
+  networks: [backend, egress]
+
+# One CPU per replica, so adding replicas is what adds capacity.
+x-worker: &worker
+  <<: *app
+  cpus: 1
+  stop_grace_period: 30s
+
 services:
   postgres:
     image: postgres:16-alpine
+    command: postgres -c max_connections=200
     environment:
       POSTGRES_USER: app
       POSTGRES_PASSWORD: app
       POSTGRES_DB: images
-    ports: ["5433:5432"]
-    volumes: [pgdata:/var/lib/postgresql/data]
+    ports: ["127.0.0.1:5433:5432"]
+    volumes: [postgres-data:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U app -d images"]
       interval: 2s
       retries: 20
+    networks: [backend, host-access]
 
-  # S3-compatible object storage for local dev (MinIO images are no longer on Docker Hub).
-  # Point the S3_* env vars at real AWS S3 in production — no code change.
-  s3:
-    image: rustfs/rustfs:latest
+  redis:
+    image: redis:7-alpine
+    # Append-only file: queued jobs survive a restart. noeviction: never drop jobs when memory is full.
+    command: redis-server --appendonly yes --maxmemory-policy noeviction
+    ports: ["127.0.0.1:6380:6379"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 20
+    networks: [backend, host-access]
+
+  migrate:
+    <<: *app
+    command: npx prisma migrate deploy
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    <<: *app
+    ports: ["127.0.0.1:4000:4000"]
     environment:
-      RUSTFS_ACCESS_KEY: devaccess
-      RUSTFS_SECRET_KEY: devsecret123
-      RUSTFS_CONSOLE_ENABLE: "true"
-    command: /data
-    ports: ["9010:9000", "9011:9001"]
-    volumes: [s3data:/data]
+      <<: *env
+      DB_POOL_MAX: "10"
+      RATE_LIMIT_PER_MINUTE: "600" # local only: room for load tests (default 30)
+
+  validate:
+    <<: *worker
+    command: node src/worker.ts validate
+
+  convert:
+    <<: *worker
+    command: node src/worker.ts convert
+
+  compress:
+    <<: *worker
+    command: node src/worker.ts compress
+
+  variants:
+    <<: *worker
+    command: node src/worker.ts variants
+
+networks:
+  # No route to the internet. Detaching a worker from `egress` cuts it off from S3 while it can still
+  # reach Redis and Postgres: see "Failure demo" in the README.
+  backend: { internal: true }
+  egress: {}
+  host-access: {}
 
 volumes:
-  pgdata:
-  s3data:
+  postgres-data:
+  redis-data:

@@ -1,9 +1,13 @@
 import { getObjectBuffer, putObject } from '../storage/s3.ts';
 import { normalize, analyzeContent, type Normalized } from '../validation/analyze.ts';
 import { evaluateBasics, evaluateContent, reason } from '../validation/evaluate.ts';
-import { findImageForProcessing, updateImage, finalizeWithSimilarityCheck } from './repository.ts';
+import { enqueue } from '../queue.ts';
+import { findImageForProcessing, updateImage, finalizeWithSimilarityCheck, rejectIfProcessing } from './repository.ts';
 
 const keysFor = (id: string) => ({ processed: `processed/${id}.jpg`, thumb: `thumbs/${id}.jpg` });
+
+/** Set in the same write that accepts an image, so "accepted" always means "in the pipeline". */
+const FIRST_RUN = { pipelineStatus: 'queued', pipelineRun: 1 } as const;
 
 /**
  * Validation pipeline, cheapest checks first:
@@ -12,6 +16,8 @@ const keysFor = (id: string) => ({ processed: `processed/${id}.jpg`, thumb: `thu
  */
 export async function processImage(imageId: string): Promise<void> {
   const image = await findImageForProcessing(imageId);
+  // Accepted but still queued: a previous attempt may have died before the enqueue below. Adding it twice is harmless.
+  if (image?.status === 'accepted' && image.pipelineStatus === 'queued') return enqueue('convert', { imageId, run: image.pipelineRun });
   if (!image || image.status !== 'processing' || !image.originalKey) return; // deleted or already finalized
 
   const original = await getObjectBuffer(image.originalKey);
@@ -37,7 +43,7 @@ export async function processImage(imageId: string): Promise<void> {
   }
 
   const metrics = await analyzeContent(jpeg, width, height);
-  await finalizeWithSimilarityCheck(imageId, metrics.phash, (nearestDistance) => {
+  const verdict = await finalizeWithSimilarityCheck(imageId, metrics.phash, (nearestDistance) => {
     const failures = evaluateContent({ ...metrics, nearestDistance });
     return {
       ...base,
@@ -45,10 +51,11 @@ export async function processImage(imageId: string): Promise<void> {
       blurScore: metrics.blurScore,
       status: failures.length ? 'rejected' : 'accepted',
       rejectionReasons: failures,
+      ...(failures.length ? {} : FIRST_RUN),
     };
   });
+  if (verdict.status === 'accepted') await enqueue('convert', { imageId, run: FIRST_RUN.pipelineRun });
 }
 
-/** Called once a job has exhausted its retries (e.g. storage outage). */
-export const markProcessingFailed = (imageId: string) =>
-  updateImage(imageId, { status: 'rejected', rejectionReasons: [reason('PROCESSING_FAILED')] });
+/** Called once a job has exhausted its retries (e.g. storage outage). Never overrides a verdict that was reached. */
+export const markProcessingFailed = (imageId: string): Promise<void> => rejectIfProcessing(imageId, [reason('PROCESSING_FAILED')]);

@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react'
-import { deleteImage, listImages, uploadImages, type ImageDto } from '@/lib/api'
+import {
+  deleteImage,
+  listImages,
+  reprocessImage,
+  subscribeToImages,
+  uploadImages,
+  type ImageDto,
+  type Pipeline,
+  type Variant,
+} from '@/lib/api'
 import { isHeic, validateFile } from '@/lib/validateFile'
 
 export type ItemStatus = 'uploading' | 'processing' | 'accepted' | 'rejected'
@@ -12,6 +21,9 @@ export interface UploadItem {
   reasons: string[]
   localPreview: string | null // object URL; null for HEIC (most browsers can't render it)
   previewUrl: string | null // server-generated JPEG thumbnail (signed URL)
+  pipeline: Pipeline | null // null until the photo is accepted
+  variants: Variant[]
+  updatedAt: string // server timestamp, '' before the upload finishes
 }
 
 type Action =
@@ -20,8 +32,12 @@ type Action =
   | { type: 'sync'; images: ImageDto[] }
   | { type: 'remove'; keys: string[] }
 
-const POLL_MS = 1500
+const REFRESH_MS = 10 * 60_000 // signed URLs last 15 minutes
 const BATCH_SIZE = 10 // matches the API's per-request file limit
+
+/** Every response signs URLs again; keep the old one for the same file so the <img> doesn't reload. */
+const keepUrl = (current: string | null, next: string | null) =>
+  current && next && current.split('?')[0] === next.split('?')[0] ? current : (next ?? current)
 
 const fromDto = (dto: ImageDto, base?: UploadItem): UploadItem => ({
   key: base?.key ?? dto.id,
@@ -30,7 +46,10 @@ const fromDto = (dto: ImageDto, base?: UploadItem): UploadItem => ({
   status: dto.status,
   reasons: dto.reasons.map((r) => r.message),
   localPreview: base?.localPreview ?? null,
-  previewUrl: dto.previewUrl ?? base?.previewUrl ?? null,
+  previewUrl: keepUrl(base?.previewUrl ?? null, dto.previewUrl),
+  pipeline: dto.pipeline,
+  variants: dto.variants,
+  updatedAt: dto.updatedAt,
 })
 
 function reducer(items: UploadItem[], action: Action): UploadItem[] {
@@ -44,10 +63,13 @@ function reducer(items: UploadItem[], action: Action): UploadItem[] {
       const known = new Set(items.map((it) => it.serverId))
       const updated = items.map((it) => {
         const dto = it.serverId ? byId.get(it.serverId) : undefined
-        return dto ? fromDto(dto, it) : it
+        return dto && dto.updatedAt >= it.updatedAt ? fromDto(dto, it) : it // responses can arrive out of order
       })
+      // Events can beat the upload response. While uploading we can't tell our own new photos from
+      // another tab's, so skip unknown ones; the reload after each upload picks them up.
+      if (items.some((it) => it.status === 'uploading')) return updated
       const fresh = action.images.filter((img) => !known.has(img.id)).map((img) => fromDto(img))
-      return [...updated, ...fresh]
+      return [...fresh, ...updated]
     }
     case 'remove':
       return items.filter((it) => !action.keys.includes(it.key))
@@ -62,25 +84,31 @@ export function useImageUploads() {
   const itemsRef = useRef(items)
   itemsRef.current = items
 
-  // Restore previous uploads on load.
-  useEffect(() => {
-    listImages()
-      .then(({ data }) => dispatch({ type: 'sync', images: data }))
-      .catch(() => undefined) // empty state is fine if the API is down; uploads will surface errors
-  }, [])
+  const sync = useCallback((images: ImageDto[]) => dispatch({ type: 'sync', images }), [])
+  const reload = useCallback(
+    () =>
+      listImages()
+        .then(({ data }) => sync(data))
+        .catch(() => undefined), // the stream reconnects by itself and reloads again
+    [sync],
+  )
 
-  // Poll only the images still being validated by the worker; stops when nothing is pending.
-  const pendingIds = items.filter((it) => it.status === 'processing' && it.serverId).map((it) => it.serverId!)
-  const pendingKey = pendingIds.join(',')
+  // Opening the stream restores previous uploads; after that the server pushes every status change.
   useEffect(() => {
-    if (!pendingKey) return
-    const timer = setInterval(() => {
-      listImages({ ids: pendingKey.split(',') })
-        .then(({ data }) => dispatch({ type: 'sync', images: data }))
-        .catch(() => undefined) // transient; next tick retries
-    }, POLL_MS)
-    return () => clearInterval(timer)
-  }, [pendingKey])
+    const unsubscribe = subscribeToImages(
+      () => void reload(),
+      ({ images, deletedIds }) => {
+        sync(images)
+        const gone = itemsRef.current.filter((it) => it.serverId && deletedIds.includes(it.serverId))
+        if (gone.length > 0) dispatch({ type: 'remove', keys: gone.map((it) => it.key) })
+      },
+    )
+    const timer = setInterval(() => void reload(), REFRESH_MS)
+    return () => {
+      unsubscribe()
+      clearInterval(timer)
+    }
+  }, [reload, sync])
 
   // Revoke object URLs on unmount.
   useEffect(
@@ -99,6 +127,9 @@ export function useImageUploads() {
         reasons: clientError ? [clientError] : [],
         localPreview: !clientError && !isHeic(file) ? URL.createObjectURL(file) : null,
         previewUrl: null,
+        pipeline: null,
+        variants: [],
+        updatedAt: '',
       }
       return { file, item, ok: !clientError }
     })
@@ -117,7 +148,15 @@ export function useImageUploads() {
         }
       }),
     )
-  }, [])
+    await reload() // catch up on events that arrived before the upload response
+  }, [reload])
+
+  const reprocess = useCallback(
+    async (item: UploadItem) => {
+      if (item.serverId) sync([await reprocessImage(item.serverId)])
+    },
+    [sync],
+  )
 
   const remove = useCallback(async (keys: string[]) => {
     const targets = itemsRef.current.filter((it) => keys.includes(it.key))
@@ -129,5 +168,5 @@ export function useImageUploads() {
     if (removed.length < targets.length) throw new Error('Some photos could not be deleted. Please try again.')
   }, [])
 
-  return { items, addFiles, remove }
+  return { items, addFiles, remove, reprocess }
 }

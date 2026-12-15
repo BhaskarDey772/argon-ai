@@ -3,12 +3,14 @@ import { Trash2Icon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
+import { PipelineInfo } from '@/components/PipelineInfo'
 import type { UploadItem } from '@/hooks/useImageUploads'
 import { cn } from '@/lib/utils'
 
 interface PhotoCardProps {
   item: UploadItem
   onRemove: (key: string) => void
+  onReprocess?: (item: UploadItem) => void
 }
 
 const BUSY_LABEL: Partial<Record<UploadItem['status'], string>> = {
@@ -16,7 +18,7 @@ const BUSY_LABEL: Partial<Record<UploadItem['status'], string>> = {
   processing: 'Checking…',
 }
 
-export function PhotoCard({ item, onRemove }: PhotoCardProps) {
+export function PhotoCard({ item, onRemove, onReprocess }: PhotoCardProps) {
   const src = item.previewUrl ?? item.localPreview
   const busyLabel = BUSY_LABEL[item.status]
 
@@ -67,6 +69,9 @@ export function PhotoCard({ item, onRemove }: PhotoCardProps) {
           <span className="max-w-full truncate text-muted-foreground" title={item.name}>
             {item.name}
           </span>
+        )}
+        {item.pipeline && item.status === 'accepted' && (
+          <PipelineInfo pipeline={item.pipeline} variants={item.variants} name={item.name} onReprocess={() => onReprocess?.(item)} />
         )}
       </figcaption>
     </motion.figure>
