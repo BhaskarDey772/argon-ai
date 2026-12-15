@@ -1,32 +1,25 @@
-import { config } from './config.ts';
-import { boss, startQueue, QUEUE } from './queue.ts';
-import { processImage, markProcessingFailed } from './images/processor.ts';
-import { warmUpFaceModel } from './validation/faces.ts';
+// Runs one service: `node src/worker.ts <validate|convert|compress|variants>`.
+// Same image for every container, only the argument differs; each can be scaled on its own.
+import { QUEUES, type QueueName } from './queue.ts';
 
-export async function startWorker(): Promise<void> {
-  await Promise.all([startQueue(), warmUpFaceModel()]);
-  await boss.work(
-    QUEUE,
-    { localConcurrency: config.workerConcurrency, includeMetadata: true, pollingIntervalSeconds: 1 },
-    async ([job]) => {
-      if (!job) return;
-      const { imageId } = job.data as { imageId: string };
-      try {
-        await processImage(imageId);
-      } catch (err) {
-        console.error(`[worker] attempt ${job.retryCount + 1} failed for ${imageId}:`, err);
-        if (job.retryCount >= job.retryLimit) await markProcessingFailed(imageId);
-        throw err; // let pg-boss schedule the retry with backoff
-      }
-    },
-  );
-  console.log(`[worker] listening on "${QUEUE}" (concurrency ${config.workerConcurrency})`);
+// Imported on demand so that, for example, the compression service never loads the face-detection model.
+const SERVICES: Record<QueueName, () => Promise<{ start: () => void | Promise<void> }>> = {
+  validate: () => import('./services/validation.ts'),
+  convert: () => import('./services/conversion.ts'),
+  compress: () => import('./services/compression.ts'),
+  variants: () => import('./services/variants.ts'),
+};
+
+export async function startService(name: QueueName): Promise<void> {
+  const service = await SERVICES[name]();
+  await service.start();
 }
 
-// Standalone mode: `npm run worker` to scale workers independently of the API.
-if (import.meta.url === `file://${process.argv[1]}`) {
-  startWorker().catch((err) => {
-    console.error(err);
+if (import.meta.main) {
+  const name = QUEUES.find((q) => q === process.argv[2]);
+  if (!name) {
+    console.error(`Usage: node src/worker.ts <${QUEUES.join('|')}>`);
     process.exit(1);
-  });
+  }
+  await startService(name);
 }

@@ -33,7 +33,7 @@ function useBatchSummary(pending: number, accepted: number, rejected: number) {
 }
 
 export default function App() {
-  const { items, addFiles, remove } = useImageUploads()
+  const { items, addFiles, remove, reprocess } = useImageUploads()
 
   const byStatus = (...statuses: UploadItem['status'][]) => items.filter((it) => statuses.includes(it.status))
   const pending = byStatus('uploading', 'processing')
@@ -44,6 +44,11 @@ export default function App() {
   const handleRemove = (keys: string[]) => {
     remove(keys).catch((err: unknown) =>
       toast.add({ type: 'error', title: 'Delete failed', description: err instanceof Error ? err.message : undefined }),
+    )
+  }
+  const handleReprocess = (item: UploadItem) => {
+    reprocess(item).catch((err: unknown) =>
+      toast.add({ type: 'error', title: 'Reprocess failed', description: err instanceof Error ? err.message : undefined }),
     )
   }
   const removeOne = (key: string) => handleRemove([key])
@@ -90,12 +95,13 @@ export default function App() {
                     <CircleCheckIcon className="size-4 text-success" aria-hidden />
                     Accepted photos
                   </CardTitle>
+                  <CardDescription>Each one is converted, compressed and saved in three sizes.</CardDescription>
                   <CardAction>
                     <Badge variant="secondary">{accepted.length}</Badge>
                   </CardAction>
                 </CardHeader>
                 <CardContent>
-                  <PhotoGrid items={accepted} onRemove={removeOne} />
+                  <PhotoGrid items={accepted} onRemove={removeOne} onReprocess={handleReprocess} />
                 </CardContent>
               </Card>
             </motion.div>

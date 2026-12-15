@@ -5,14 +5,15 @@ import { PhotoCard } from './PhotoCard'
 interface PhotoGridProps {
   items: UploadItem[]
   onRemove: (key: string) => void
+  onReprocess?: (item: UploadItem) => void
 }
 
-export function PhotoGrid({ items, onRemove }: PhotoGridProps) {
+export function PhotoGrid({ items, onRemove, onReprocess }: PhotoGridProps) {
   return (
-    <div className="grid grid-cols-[repeat(auto-fill,minmax(130px,1fr))] gap-4">
+    <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
       <AnimatePresence mode="popLayout">
         {items.map((item) => (
-          <PhotoCard key={item.key} item={item} onRemove={onRemove} />
+          <PhotoCard key={item.key} item={item} onRemove={onRemove} onReprocess={onReprocess} />
         ))}
       </AnimatePresence>
     </div>

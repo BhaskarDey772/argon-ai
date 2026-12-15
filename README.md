@@ -1,123 +1,197 @@
-# Photo Upload & Validation
+# Photo Upload, Validation & Media Pipeline
 
-Users select a batch of photos (any number at a time). Each photo is uploaded, validated asynchronously, and sorted into
-**Accepted** or **Rejected** with a human-readable reason. Rejected photos can be removed individually or all at once.
+Users upload photos. Each one is validated (Part 1), and every accepted photo then goes through a media pipeline of three
+independent services (Part 2): **conversion → compression → variant generation**. The page shows each step live, and a
+failed photo shows why it failed and can be reprocessed.
 
-| Layer      | Choice                                                                                       |
-| ---------- | -------------------------------------------------------------------------------------------- |
-| Frontend   | React 19 + Vite + TypeScript, Tailwind CSS v4, shadcn/ui (Base UI), Motion                   |
-| API        | Node.js + Express 5 (REST), TypeScript (run natively via type stripping, `tsc` for checks)  |
-| Database   | PostgreSQL 16 via **Prisma 7** (driver adapter `@prisma/adapter-pg`)                         |
-| Queue      | **pg-boss** (Postgres-backed job queue)                                                      |
-| Storage    | S3 through **AWS SDK v3** (`@aws-sdk/client-s3`, presigned URLs). Locally: RustFS (S3-compatible) |
-| Images     | `sharp` (decode, EXIF-rotate, resize, thumbnails), `heic-convert` (HEIC → JPEG)              |
-| Faces      | `@vladmandic/face-api` (SSD MobileNet v1) on the TensorFlow.js WASM backend                  |
+| Layer    | Choice                                                                                      |
+| -------- | ------------------------------------------------------------------------------------------- |
+| Frontend | React 19, Vite, TypeScript, Tailwind CSS v4, shadcn/ui                                      |
+| API      | Node.js 26, Express 5, TypeScript (run natively, `tsc` only checks types)                   |
+| Queue    | BullMQ on Redis, one queue per service                                                      |
+| Database | PostgreSQL with Prisma 7                                                                    |
+| Storage  | AWS S3, private bucket, presigned URLs                                                      |
+| Images   | `sharp` (libvips, mozjpeg), `heic-convert` (HEIC), `@vladmandic/face-api` (face detection)  |
 
-## Run it
+## Setup
 
-```bash
-docker compose up -d postgres             # Postgres :5433 (add `s3` for local RustFS instead of AWS)
-
-cp .env.example .env                      # repo root: fill in Neon DATABASE_URL + AWS keys / region / bucket
-
-cd server
-npm install                               # also runs `prisma generate`
-npm run migrate                           # prisma migrate deploy
-npm run dev                               # API + in-process worker on :4000
-npm run typecheck                         # tsc --noEmit
-npm test                                  # unit + pipeline tests (no DB/S3 needed)
-./scripts/smoke.sh                        # end-to-end QA against the running API
-
-cd ../web
-npm install
-npm run dev                               # http://localhost:5173 (proxies /api → :4000)
-```
-
-Node ≥ 22.18 (server `.ts` files run directly via Node's built-in type stripping — no build step; developed on Node 26).
-Docker is only for local Postgres/S3; the app itself always runs with npm. With a Neon `DATABASE_URL` you can skip Docker.
-
-### Production / single port
+You need Docker with Compose, and an S3 bucket plus an IAM user with `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`
+and `s3:ListBucket` on it.
 
 ```bash
-npm run build     # (repo root) install both apps, typecheck server, build web → web/dist
-npm start         # prisma migrate deploy, then one process on $PORT: /api/* + the built frontend
+cp .env.example .env            # fill in AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, S3_BUCKET
+docker compose up -d --build    # Postgres, Redis, migrations, API + frontend, all workers
 ```
 
-When `web/dist` exists, the API serves it (hashed `/assets` cached forever, SPA fallback for other routes), so the
-frontend and API share one origin: no CORS, no proxy.
+Then open <http://localhost:4000>.
 
-### Deploy to Render (free) + Neon
+Compose sets its own database and Redis addresses, so a hosted `DATABASE_URL` in `.env` is never touched.
 
-1. Neon: create a project and copy the connection string (keep `?sslmode=require`). Pooled or direct both work:
-   pg-boss polls every second, and `LISTEN/NOTIFY` (not available on the pooled endpoint) is only a latency hint.
-2. AWS: create a private S3 bucket and an IAM user with `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`,
-   `s3:ListBucket` on it.
-3. Push to GitHub, then in Render: **New → Blueprint** and pick the repo. `render.yaml` sets the build/start commands,
-   the health check and the free plan; Render prompts for `DATABASE_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
-   `AWS_REGION` and `S3_BUCKET` (or paste your root `.env` via Environment → "Add from .env").
-   Node version comes from `.node-version`.
+The test and load scripts run on the host (Node 22.18 or newer):
 
-Free-tier caveats: the service sleeps after ~15 min without traffic (first request then takes ~1 min to wake), and
-`WORKER_CONCURRENCY=1` keeps face detection inside the 512 MB limit (measured ~260 MB after processing).
+```bash
+cd server && npm install
+npm test                        # unit tests, no services needed
+npm run check-pipeline          # end to end against the running stack
+npm run load-test               # 50 photos at once
+./scripts/smoke.sh              # every Part 1 validation rule
+```
 
 ## Architecture
 
 ```
- Browser ──(1) POST /api/images multipart, ≤10 files/request (client chunks bigger selections)
-    │            ├─ magic-byte sniff (file-type) → bad format: row = rejected, nothing stored
-    │            ├─ PutObject originals/<uuid>.<ext> → S3 (private bucket)
-    │            ├─ INSERT images (status = processing)
-    │            └─ pg-boss.send('image.validate', {imageId})       ◄── returns 202 immediately
-    │
-    │       Worker (same process by default, or `npm run worker` × N)
-    │            ├─ GetObject original → HEIC? heic-convert → sharp: EXIF-rotate, strip metadata, JPEG
-    │            ├─ PutObject processed/<id>.jpg + thumbs/<id>.jpg
-    │            ├─ size / resolution checks (cheap, short-circuit)
-    │            ├─ face detection → face count, face size, blur on face crop, dHash
-    │            └─ TX { advisory lock → nearest accepted hash (Hamming) → UPDATE accepted|rejected }
-    │
-    └──(2) GET /api/images?ids=… every 1.5 s, only while something is processing
-           → status, reasons, presigned thumbnail URL (15 min)
+Browser ── POST /api/images ──► API ──► S3 originals/<id>.<ext>
+   ▲                             │ ──► Postgres (status: processing)
+   │                             └───► queue: validate ──► Validation service ── rejected, with reasons
+   │                                                              │ accepted
+   │                                                              ▼
+   │                             queue: convert  ──► Conversion service    HEIC/PNG/JPEG → normalized JPEG
+   │                                                              ▼
+   │                             queue: compress ──► Compression service   mozjpeg, records bytes and ratio
+   │                                                              ▼
+   │                             queue: variants ──► Variant service       thumbnail 320 px, web 1280 px, full
+   │                                                              │
+   │   every service: read S3 → work → write S3 → write Postgres → enqueue the next stage
+   │                                                              │ "image <id> changed"
+   └── server-sent events ◄── API ◄── Redis pub/sub ◄─────────────┘
 ```
 
-### Why these choices
+| Path                        | What it is                                                                        |
+| --------------------------- | --------------------------------------------------------------------------------- |
+| `server/src/services/`      | One file per service, plus `run-service.ts`: the claim, retry and hand-over logic they share |
+| `server/src/pipeline/`      | `transform.ts` (pure image code), `repository.ts` (state changes), `errors.ts`, `keys.ts` |
+| `server/src/worker.ts`      | Entry point: `node src/worker.ts convert` runs exactly one service                |
+| `server/src/images/`        | REST routes, SSE stream, Part 1 validation                                        |
+| `docker-compose.yml`        | One image, one container type per service                                         |
 
-- **Async processing via a queue.** Face detection + decoding is 300–500 ms of CPU per image. Doing it inside the
-  request would block uploads and make a 12-photo batch slow. The API only stores and enqueues; the user sees each
-  photo flip from *Checking…* to its verdict as soon as its own job finishes.
-- **pg-boss instead of Redis/SQS.** Durable, retryable (2 retries, exponential backoff), uses `SKIP LOCKED` so workers
-  scale horizontally, and needs no extra infrastructure — Postgres is already there. Swap for SQS/BullMQ if job volume
-  outgrows Postgres.
-- **Worker in-process by default, separable.** `RUN_WORKER=false` + `npm run worker` runs API and workers as separate
-  deployments that scale independently.
-- **Polling instead of WebSockets/SSE.** Simpler, stateless, works behind any load balancer. Polling is scoped to the
-  pending ids and stops when nothing is pending. SSE would be the next step for lower latency.
-- **Prisma 7 with the pg driver adapter.** Typed models, migrations, `groupBy` for counts. Two things Prisma can't
-  express are raw SQL, on purpose: the partial index (`WHERE status = 'accepted'`) and the Hamming-distance query
-  (`bit_count(phash # $1)`).
-- **S3 with presigned GETs.** Bucket is private. The browser only receives 15-minute signed URLs for thumbnails.
-  Uses real AWS S3 via `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_REGION` / `S3_BUCKET` (bucket must exist, stays private).
-  For offline dev, set `S3_ENDPOINT=http://localhost:9010` to use the docker-compose RustFS instead — no code change.
+### Decisions
 
-### Database schema (`server/prisma/schema.prisma`)
+- **Three queues, not one job with three steps.** Each service has its own backlog, so you can see which one is behind
+  and scale only that one. A failure in one stage doesn't repeat the stages before it on retry.
+- **Services are stateless.** A worker holds nothing between jobs: files are in S3, state in Postgres, work in Redis.
+  Any replica can take any job, and killing one loses nothing.
+- **One codebase and one image, separate processes.** Services only share the queue, the database and S3 and could be split
+  into repositories. For one team that would add build and versioning work without any benefit yet.
+- **Postgres is the source of truth, Redis only carries work.** Progress and failure reasons stay in Postgres after a job
+  has left the queue.
+- **SSE instead of WebSockets.** Updates only go one way, it is plain HTTP, and browsers reconnect by themselves. Workers
+  run in other containers, so they announce changes over Redis pub/sub and each API instance forwards them. Nothing is
+  replayed after a disconnect: the page reloads the list whenever the stream opens.
+- **Variants are generated ahead of time, not resized on request** (Cloudflare Images, Lambda@Edge). Reads stay cheap and
+  predictable, at the price of storage. An on-demand resizer makes more sense with many or unknown sizes.
 
-`images`: `id uuid`, `original_name`, `mime_type`, `size_bytes`, `status image_status enum`,
-`rejection_reasons jsonb` (`[{code, message}]`), `original_key / processed_key / thumb_key`, `width`, `height`,
-`face_count`, `blur_score`, `phash bigint`, timestamps.
+### Processing the same image twice
 
-Indexes:
-- `(created_at DESC, id DESC)` and `(status, created_at DESC, id DESC)` → the list endpoint uses **keyset pagination**
-  (cost stays O(limit) at any depth, unlike OFFSET).
-- Partial index on `phash WHERE status = 'accepted'` → the similarity check only looks at accepted photos.
+| Risk                                    | What prevents it                                                                       |
+| --------------------------------------- | -------------------------------------------------------------------------------------- |
+| Reprocess clicked twice                 | Starting a run is one conditional `UPDATE`. One request gets `202`, the others `409`    |
+| Same job queued twice                   | Job id is `<imageId>-r<run>`; BullMQ ignores an id it already has                      |
+| Late job from an earlier run            | Jobs carry their run number; every write requires it to be the current one            |
+| Worker dies after saving, before enqueueing the next stage | The job is delivered again, sees its stage is done and only enqueues |
+| Duplicate variants                      | S3 keys depend only on the image id, and `(image_id, name)` is the primary key         |
+
+### Failures
+
+| Failure                          | What happens                                                                             |
+| -------------------------------- | ---------------------------------------------------------------------------------------- |
+| Photo breaks a validation rule   | Rejected with every reason. It never enters the pipeline, not even through reprocess      |
+| File can't be converted          | Fails at conversion at once, without retries: `UNPROCESSABLE_IMAGE`                       |
+| S3 unreachable                   | 3 attempts with exponential backoff, then `STORAGE_UNAVAILABLE`                           |
+| Worker killed mid-job            | Its lock expires after up to 30 s and another worker takes the job                        |
+| Job that keeps killing workers   | Given up after the second crash: `WORKER_CRASHED`                                         |
+| Redis restarted                  | Jobs are in the append-only file; workers reconnect                                       |
+
+The reason is stored in `image_stages` (stage, attempts, code, message), returned by the API and shown on the photo with a
+**Reprocess** button. Reprocessing starts again from the stored original.
+
+### Data
+
+- `images`: upload, validation result, `pipeline_status`, `pipeline_run`.
+- `image_stages`, key `(image_id, stage)`: status, attempts, timings, input and output bytes, compression ratio, error.
+- `image_variants`, key `(image_id, name)`: S3 key and URL, format, width, height, bytes.
+
+```
+originals/<id>.<ext>
+images/<id>/converted.jpg
+images/<id>/compressed.jpg
+images/<id>/variants/{thumbnail,web,full}.jpg
+```
 
 ### REST API
 
-| Method | Path                | Notes                                                                                   |
-| ------ | ------------------- | --------------------------------------------------------------------------------------- |
-| POST   | `/api/images`       | multipart `files` (≤10 per request, ≤20 MB each). `202` with one record per file.        |
-| GET    | `/api/images`       | `?status=accepted\|rejected\|processing&ids=a,b&limit=50&cursor=…` → `{data, meta: {nextCursor, counts}}` |
-| GET    | `/api/images/:id`   | single image                                                                            |
-| DELETE | `/api/images/:id`   | deletes the row and all S3 objects. `204`                                               |
+| Method | Path                         | Notes                                                                             |
+| ------ | ---------------------------- | --------------------------------------------------------------------------------- |
+| POST   | `/api/images`                | multipart `files`, up to 10 per request, 20 MB each → `202`                       |
+| GET    | `/api/images`                | `?status=&ids=a,b&limit=&cursor=` → `{data, meta: {nextCursor, counts}}`           |
+| GET    | `/api/images/:id`            | validation result, pipeline stages, variants with presigned URLs (15 min)         |
+| GET    | `/api/images/events`         | server-sent events, each one `{images, deletedIds}`                             |
+| POST   | `/api/images/:id/reprocess`  | `202`; `409` if a run is in progress or the image was never accepted             |
+| DELETE | `/api/images/:id`            | removes the row and every S3 object                                               |
+| GET    | `/api/queues`                | waiting, active, delayed and failed jobs per service                              |
+
+## Load test
+
+```bash
+cd server
+npm run load-test -- --cleanup                      # 50 photos (--count to change), one worker per service
+docker compose up -d --no-recreate --scale validate=3 --scale convert=2 --scale compress=3 --scale variants=4
+npm run load-test -- --cleanup                      # the same load, more workers
+```
+
+It creates photos that are all different, sends every upload request at the same moment through the public API, prints each
+queue's backlog every second, and ends with throughput, latency and time per stage. `--cleanup` deletes the test photos.
+
+Nothing is skipped: each photo is a sharp portrait on its own random backdrop and has to pass every validation rule before
+it enters the pipeline. Compose only raises the upload rate limit (`RATE_LIMIT_PER_MINUTE`).
+
+Measured on a 12-core laptop on a mobile hotspot, against S3 in us-east-1. 50 photos (2400 px JPEG, one PNG in ten), one
+CPU and one job at a time per worker:
+
+| Workers (validate / convert / compress / variants) | Accepted and completed | Total time | p50 / p95 per photo, with queueing |
+| -------------------------------------------------- | ---------------------- | ---------- | ---------------------------------- |
+| 1 / 1 / 1 / 1                                      | 50 / 50                | 125 s      | 74 s / 120 s                       |
+| 3 / 2 / 3 / 4                                      | 50 / 50                | 69 s       | 47 s / 64 s                        |
+
+- The uploads themselves finish in 5 to 8 seconds in both cases. The queues absorb the burst.
+- With one worker each, the backlog sits in front of validation (face detection), so that is the first service to scale.
+  Variant generation is the slowest of the three pipeline services (about 2 s per photo, compared with 1.5 s).
+- The internet connection is the limit on this setup, not the code. In another 3 / 2 / 3 / 4 run the connection kept
+  dropping: 14 attempts failed and were retried, all 50 photos still completed, but it took 184 s.
+
+## Failure demo
+
+Each worker is on two Docker networks: `backend` (Redis and Postgres, no internet) and `egress` (internet). Removing
+`egress` simulates an S3 outage for a single service, and it can still report the failure.
+
+```bash
+# 1. S3 outage → upload a photo → "Could not reach file storage after 3 attempts"
+docker network disconnect aragon-image-uploader_egress aragon-image-uploader-compress-1
+# 2. Recover → click Reprocess → completes, still three variants
+docker network connect aragon-image-uploader_egress aragon-image-uploader-compress-1
+
+# Kill a worker during a load test: its job is requeued and finishes
+docker kill aragon-image-uploader-compress-1 && docker start aragon-image-uploader-compress-1
+docker compose logs -f compress
+```
+
+`npm run check-pipeline` also covers three simultaneous reprocess requests, and proves that photos breaking a validation
+rule never enter the pipeline.
+
+## Tradeoffs and next steps
+
+- **Every stage goes through S3.** That keeps workers stateless, but each stage spends part of its time on downloads and
+  uploads. Run the workers in the bucket's region, where this is much faster.
+- **HEIC is decoded twice**, once for validation and once for conversion. Reusing the validation output would save that
+  work but tie the pipeline to Part 1's internals.
+- **Reprocessing restarts all three stages** instead of resuming at the failed one. Simpler, and always correct.
+- **Scaling is manual.** In production, scale each service on its queue length (KEDA, or ECS with a CloudWatch metric).
+- **Redis is a single node.** Use a managed one with a replica in production.
+- **Uploads pass through the API**, which needs the bytes to check the real file type. At higher volume use presigned
+  uploads straight to S3.
+- **A photo deleted mid-job can leave an object in S3.** A lifecycle rule or a sweeper job would remove it.
+- **No authentication.** Images would belong to a user, and every query would filter by that user.
+- **Face detection runs on the CPU** (about 250 ms per image), and the duplicate check is a linear scan over accepted
+  photos, fine up to roughly a million rows.
 
 ## Validation rules
 
@@ -143,7 +217,7 @@ Design notes:
 - **Race condition**: two near-identical photos processed at the same moment could both pass. Accept/reject runs in a
   transaction behind `pg_advisory_xact_lock`, so the similarity check and the status update are atomic.
 - **HEIC**: sharp's prebuilt libvips has no HEVC decoder (patent licensing), so HEIC is decoded by libheif compiled to
-  WASM (`heic-convert`), then normalised by sharp. The converted JPEG is stored as `processed_key`. The browser can't
+  WASM (`heic-convert`), then normalised by sharp. The browser can't
   preview HEIC, so the card shows a placeholder until the server thumbnail is ready.
 
 ## Security
@@ -151,52 +225,13 @@ Design notes:
 - Magic-byte type detection. Client extension and `Content-Type` are ignored.
 - Object keys are server-generated UUIDs, never derived from filenames (no path traversal). Filenames are display-only,
   UTF-8 repaired, stripped of control characters and truncated. React escapes them on render.
-- Upload limits: 20 MB/file, 10 files/request, 30 uploads/min/IP (`express-rate-limit`). `sharp` `limitInputPixels`
+- Upload limits: 20 MB/file, 10 files/request, 30 upload requests/min/IP (`express-rate-limit`). `sharp` `limitInputPixels`
   guards against decompression bombs.
 - EXIF (including GPS) is stripped from processed images and thumbnails.
 - Private bucket, short-lived presigned URLs, `helmet` headers, CORS locked to the web origin, input validation on every
   query parameter (status enum, UUIDs, limit bounds, cursor shape), generic 500s (details only in server logs).
 
-## Tests & QA
+## Hosted deploy
 
-```bash
-cd server && npm test        # 17 tests: pixel math, rule evaluation, real pipeline on fixtures
-./scripts/smoke.sh           # uploads every fixture to the running API and prints verdicts
-```
-
-Fixtures (`server/test/fixtures`, generated by `scripts/make-fixtures.ts` from face-api's MIT-licensed demo photos):
-
-| Fixture                   | Expected                                  |
-| ------------------------- | ----------------------------------------- |
-| `valid-1.jpg`             | accepted                                  |
-| `valid-2.heic`            | accepted (HEIC converted)                 |
-| `blurry-face.jpg`         | Photo is blurry                           |
-| `low-resolution.jpg`      | Resolution is too low                     |
-| `multiple-faces.jpg`      | Multiple faces detected (3 found)         |
-| `face-too-small.jpg`      | Face is too far away                      |
-| `no-face.jpg`             | No face detected                          |
-| `similar-to-valid-1.jpg`  | Too similar to another upload             |
-| `wrong-format.webp`       | Unsupported format (client and server)    |
-| `fake-image.png`          | Unsupported format (text renamed `.png`, caught by magic bytes) |
-
-Manual QA checklist (UI):
-1. Select 12 mixed photos at once → all appear under *In progress*, then each animates into Accepted/Rejected.
-2. Drop a `.webp` or `.gif` → rejected instantly on the client, never uploaded.
-3. Upload an iPhone HEIC → shows a placeholder, then a real thumbnail once converted.
-4. Upload the same photo twice → second is *Too similar*. Delete the first, re-upload the second → accepted.
-5. *Remove all* on rejected → rows and S3 objects deleted (check the RustFS console at :9011).
-6. Reload the page → state restored from the API.
-7. `curl -F files=@fake-image.png localhost:4000/api/images` → rejected by magic bytes even though the client was bypassed.
-8. A file over 20 MB → `413` with a clear message.
-
-## Known limits / next steps
-
-- **Upload path**: bytes pass through the API (needed for magic-byte sniffing). At scale, switch to presigned
-  direct-to-S3 uploads, with an S3 event → queue for validation.
-- **Similarity scan** is linear over accepted hashes (fine to ~10⁶ rows). Beyond that use a BK-tree or a pgvector bit
-  index, and scope the set per user.
-- **Global advisory lock** serialises only the tiny finalise step. Key it per user once uploads are user-scoped.
-- **No auth.** Images would be scoped by `user_id` (FK + index), and every query filtered by it.
-- **Face detection on CPU/WASM** (~250 ms/image). Use `tfjs-node`/GPU or a hosted model for higher throughput.
-- Deleting a photo while its job is mid-flight can leave its processed/thumb objects in S3. An S3 lifecycle rule or a
-  sweeper job would clean those up.
+`render.yaml` runs everything in one process (`RUN_WORKER=true`) on Render with Neon, and needs a `REDIS_URL`. That is
+enough for a small demo; the Compose setup above is the one that scales.

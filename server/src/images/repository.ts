@@ -19,6 +19,11 @@ const PUBLIC_FIELDS = {
   faceCount: true,
   blurScore: true,
   createdAt: true,
+  updatedAt: true,
+  pipelineStatus: true,
+  pipelineRun: true,
+  stages: true,
+  variants: { select: { name: true, key: true, url: true, format: true, width: true, height: true, bytes: true } },
 } as const;
 
 /** Typed patch: rejectionReasons is Json in Prisma, narrowed here to our Reason shape. */
@@ -34,11 +39,17 @@ export const insertImage = (data: ImageCreate) => prisma.image.create({ data, se
 
 export const findImage = (id: string) => prisma.image.findUnique({ where: { id }, select: PUBLIC_FIELDS });
 
+export const findImages = (ids: string[]) => prisma.image.findMany({ where: { id: { in: ids } }, select: PUBLIC_FIELDS });
+
 export type PublicImage = NonNullable<Awaited<ReturnType<typeof findImage>>>;
 
 export const findImageForProcessing = (id: string) => prisma.image.findUnique({ where: { id } });
 
 export const updateImage = (id: string, data: ImagePatch) => prisma.image.update({ where: { id }, data });
+
+export async function rejectIfProcessing(id: string, rejectionReasons: Reason[]): Promise<void> {
+  await prisma.image.updateMany({ where: { id, status: 'processing' }, data: { status: 'rejected', rejectionReasons } });
+}
 
 export const deleteImage = (id: string) => prisma.image.delete({ where: { id } });
 

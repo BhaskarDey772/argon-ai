@@ -5,6 +5,23 @@ export interface Reason {
   message: string
 }
 
+export type PipelineStatus = 'queued' | 'converting' | 'compressing' | 'generating' | 'completed' | 'failed'
+
+export interface Pipeline {
+  status: PipelineStatus
+  run: number
+  error: { stage: string; code: string; message: string } | null
+  stages: { stage: string; status: string; inputBytes: number | null; outputBytes: number | null }[]
+}
+
+export interface Variant {
+  name: string
+  url: string
+  width: number
+  height: number
+  bytes: number
+}
+
 export interface ImageDto {
   id: string
   originalName: string
@@ -15,7 +32,10 @@ export interface ImageDto {
   faceCount: number | null
   blurScore: number | null
   previewUrl: string | null
+  pipeline: Pipeline | null
+  variants: Variant[]
   createdAt: string
+  updatedAt: string
 }
 
 interface ListResponse {
@@ -47,3 +67,24 @@ export function listImages(params: { ids?: string[]; limit?: number } = {}): Pro
 }
 
 export const deleteImage = (id: string): Promise<void> => request<void>(`/api/images/${id}`, { method: 'DELETE' })
+
+export async function reprocessImage(id: string): Promise<ImageDto> {
+  const { data } = await request<{ data: ImageDto }>(`/api/images/${id}/reprocess`, { method: 'POST' })
+  return data
+}
+
+export interface ImageChanges {
+  images: ImageDto[]
+  deletedIds: string[]
+}
+
+/**
+ * Live updates over server-sent events. `onOpen` also runs after every automatic reconnect, which is
+ * when the caller should reload the list: changes made while disconnected are not replayed.
+ */
+export function subscribeToImages(onOpen: () => void, onChanges: (changes: ImageChanges) => void): () => void {
+  const source = new EventSource('/api/images/events')
+  source.onopen = onOpen
+  source.onmessage = (event: MessageEvent<string>) => onChanges(JSON.parse(event.data) as ImageChanges)
+  return () => source.close()
+}

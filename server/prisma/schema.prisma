@@ -17,6 +17,26 @@ enum ImageStatus {
   @@map("image_status")
 }
 
+/// Position in the media pipeline. Null on an image = it never entered (still validating, or rejected).
+enum PipelineStatus {
+  queued
+  converting
+  compressing
+  generating
+  completed
+  failed
+
+  @@map("pipeline_status")
+}
+
+enum StageStatus {
+  running
+  done
+  failed
+
+  @@map("stage_status")
+}
+
 model Image {
   id               String      @id @default(uuid()) @db.Uuid
   originalName     String      @map("original_name") @db.VarChar(255)
@@ -36,6 +56,11 @@ model Image {
   blurScore        Float?      @map("blur_score")
   /// 64-bit dHash for near-duplicate detection
   phash            BigInt?
+  pipelineStatus   PipelineStatus? @map("pipeline_status")
+  /// Bumped by every reprocess. Jobs carry the run they belong to, so a late job from an older run is ignored.
+  pipelineRun      Int         @default(0) @map("pipeline_run")
+  stages           ImageStage[]
+  variants         ImageVariant[]
   createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt        DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -44,4 +69,44 @@ model Image {
   @@index([status, createdAt(sort: Desc), id(sort: Desc)])
   // + partial index on phash WHERE status='accepted' (raw SQL in the migration; Prisma can't express partial indexes).
   @@map("images")
+}
+
+/// One row per image and service: progress, timings, sizes, and the reason when it failed.
+model ImageStage {
+  imageId          String      @map("image_id") @db.Uuid
+  /// convert | compress | variants
+  stage            String      @db.VarChar(16)
+  status           StageStatus
+  attempts         Int
+  inputBytes       Int?        @map("input_bytes")
+  outputBytes      Int?        @map("output_bytes")
+  /// output / input: 0.35 means the output is 35% of the input size
+  compressionRatio Float?      @map("compression_ratio")
+  errorCode        String?     @map("error_code") @db.VarChar(64)
+  errorMessage     String?     @map("error_message")
+  startedAt        DateTime    @map("started_at") @db.Timestamptz(6)
+  finishedAt       DateTime?   @map("finished_at") @db.Timestamptz(6)
+  image            Image       @relation(fields: [imageId], references: [id], onDelete: Cascade)
+
+  @@id([imageId, stage])
+  @@map("image_stages")
+}
+
+/// The composite key makes duplicate variants impossible; reprocessing upserts the same rows.
+model ImageVariant {
+  imageId   String   @map("image_id") @db.Uuid
+  /// thumbnail | web | full
+  name      String   @db.VarChar(16)
+  key       String   @db.VarChar(512)
+  /// canonical S3 URL; the bucket is private, so the API hands out presigned versions
+  url       String
+  format    String   @db.VarChar(16)
+  width     Int
+  height    Int
+  bytes     Int
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  image     Image    @relation(fields: [imageId], references: [id], onDelete: Cascade)
+
+  @@id([imageId, name])
+  @@map("image_variants")
 }

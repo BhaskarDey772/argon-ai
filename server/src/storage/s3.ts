@@ -25,16 +25,41 @@ const client = new S3Client({
   endpoint,
   forcePathStyle: Boolean(endpoint), // S3-compatible local servers need path-style
   credentials: { accessKeyId, secretAccessKey },
+  maxAttempts: 2, // the job queue does the long retries
+  // Without these a connection that dies mid-request hangs the worker: by default the SDK only logs a warning.
+  requestHandler: { connectionTimeout: 5_000, socketTimeout: 8_000, requestTimeout: 60_000, throwOnRequestTimeout: true },
 });
 
+/** Any S3 failure, so callers can tell "storage is down" apart from "this image is bad". */
+export class StorageError extends Error {
+  readonly notFound: boolean;
+  constructor(operation: string, key: string, cause: unknown) {
+    super(`S3 ${operation} failed for ${key}: ${cause instanceof Error ? cause.message || cause.name : String(cause)}`, { cause });
+    this.name = 'StorageError';
+    this.notFound = cause instanceof Error && cause.name === 'NoSuchKey';
+  }
+}
+
+/** Canonical (unsigned) object URL, stored in the database. */
+export const objectUrl = (key: string): string =>
+  endpoint ? `${endpoint}/${bucket}/${key}` : `https://${bucket}.s3.${region}.amazonaws.com/${key}`;
+
 export async function putObject(key: string, body: Buffer, contentType: string): Promise<void> {
-  await client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: contentType }));
+  try {
+    await client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: contentType }));
+  } catch (err) {
+    throw new StorageError('upload', key, err);
+  }
 }
 
 export async function getObjectBuffer(key: string): Promise<Buffer> {
-  const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-  if (!res.Body) throw new Error(`S3 object ${key} has no body`);
-  return Buffer.from(await res.Body.transformToByteArray());
+  try {
+    const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+    if (!res.Body) throw new Error('empty response body');
+    return Buffer.from(await res.Body.transformToByteArray());
+  } catch (err) {
+    throw new StorageError('download', key, err);
+  }
 }
 
 export async function deleteObjects(keys: (string | null)[]): Promise<void> {
