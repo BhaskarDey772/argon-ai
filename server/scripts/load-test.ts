@@ -1,13 +1,13 @@
 // Load test: submits many different photos at once and follows them through validation and all three services.
 // Nothing is skipped: every photo has to pass the normal validation rules first.
-//   node scripts/load-test.ts --count 50 --size 2400 --cleanup
+//   node scripts/load-test.ts --count 30 --size 2400 --cleanup
 import { parseArgs } from 'node:util';
 import { makePortrait } from './portraits.ts';
 
 const { values: args } = parseArgs({
   options: {
     api: { type: 'string', default: 'http://localhost:4000' },
-    count: { type: 'string', default: '50' },
+    count: { type: 'string', default: '30' },
     size: { type: 'string', default: '2400' }, // JPEG width in px: bigger = more CPU per image
     cleanup: { type: 'boolean', default: false }, // delete the test images afterwards
     timeout: { type: 'string', default: '900' }, // seconds

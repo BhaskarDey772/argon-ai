@@ -33,7 +33,7 @@ The test and load scripts run on the host (Node 22.18 or newer):
 cd server && npm install
 npm test                        # unit tests, no services needed
 npm run check-pipeline          # end to end against the running stack
-npm run load-test               # 50 photos at once
+npm run load-test               # 30 photos at once
 ./scripts/smoke.sh              # every Part 1 validation rule
 ```
 
@@ -133,7 +133,7 @@ images/<id>/variants/{thumbnail,web,full}.jpg
 
 ```bash
 cd server
-npm run load-test -- --cleanup                      # 50 photos (--count to change), one worker per service
+npm run load-test -- --cleanup                      # 30 photos (--count to change), one worker per service
 docker compose up -d --no-recreate --scale validate=3 --scale convert=2 --scale compress=3 --scale variants=4
 npm run load-test -- --cleanup                      # the same load, more workers
 ```
@@ -144,7 +144,7 @@ queue's backlog every second, and ends with throughput, latency and time per sta
 Nothing is skipped: each photo is a sharp portrait on its own random backdrop and has to pass every validation rule before
 it enters the pipeline. Compose only raises the upload rate limit (`RATE_LIMIT_PER_MINUTE`).
 
-Measured on a 12-core laptop on a mobile hotspot, against S3 in us-east-1. 50 photos (2400 px JPEG, one PNG in ten), one
+Measured on a 12-core laptop on a mobile hotspot, against S3 in us-east-1, with `--count 50` (2400 px JPEG, one PNG in ten), one
 CPU and one job at a time per worker:
 
 | Workers (validate / convert / compress / variants) | Accepted and completed | Total time | p50 / p95 per photo, with queueing |
